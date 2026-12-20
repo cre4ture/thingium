@@ -433,7 +433,6 @@ func TestAPIServiceRequests(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.URL, func(t *testing.T) {
 			t.Parallel()
 			testHTTPRequest(t, baseURL, tc, testAPIKey)
@@ -976,6 +975,103 @@ func TestHtmlFormLogin(t *testing.T) {
 		resp = performResourceRequest(resourceUrl404, resp.Cookies())
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("Unexpected non-404 return code %d for authed request", resp.StatusCode)
+		}
+	})
+}
+
+func TestTokenLogin(t *testing.T) {
+	t.Parallel()
+
+	cfg := newMockedConfig()
+	cfg.GUIReturns(config.GUIConfiguration{
+		User:                "üser",
+		Password:            "$2a$10$IdIZTxTg/dCNuNEGlmLynOjqg4B1FvDKuIV5e0BB3pnWVHNb8.GSq", // bcrypt of "räksmörgås" in UTF-8
+		APIKey:              testAPIKey,
+		SendBasicAuthPrompt: false,
+	})
+	baseURL := startHTTP(t, cfg)
+
+	acquireToken := func() string {
+		resp := httpRequest(http.MethodPost, baseURL+"/rest/auth/logintoken", nil, "", "", testAPIKey, "", "", "", nil, t)
+		var body map[string]string
+
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Errorf("Unexpected json decoding failure %v", err)
+		}
+		return body["token"]
+	}
+
+	tryLoadWithToken := func(token string) *http.Response {
+		client := http.Client{
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		req, err := http.NewRequest(http.MethodGet, baseURL+"/?token="+token, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !(resp.StatusCode >= 300 && resp.StatusCode <= 399) {
+			t.Errorf("Expected redirect, got %+v", resp)
+		}
+		if resp.Header.Get("Location") != "/" {
+			t.Errorf("Expected redirect to /, got %+v", resp)
+		}
+		return resp
+	}
+
+	t.Run("Invalid token is redirected away without logging in", func(t *testing.T) {
+		t.Parallel()
+
+		resp := tryLoadWithToken("aaaaaaa")
+		if hasSessionCookie(resp.Cookies()) {
+			t.Errorf("Unexpected session cookie for invalid token")
+		}
+	})
+
+	t.Run("Token auth works", func(t *testing.T) {
+		t.Parallel()
+
+		token := acquireToken()
+		resp := tryLoadWithToken(token)
+		fmt.Printf("%+v\n", resp)
+		if !hasSessionCookie(resp.Cookies()) {
+			t.Errorf("Expected session cookie for valid token")
+		}
+	})
+
+	t.Run("Logout removes the session cookie", func(t *testing.T) {
+		token := acquireToken()
+		resp := tryLoadWithToken(token)
+		if !hasSessionCookie(resp.Cookies()) {
+			t.Errorf("Expected session cookie for valid token")
+		}
+
+		logoutResp := httpPost(baseURL+"/rest/noauth/auth/logout", nil, resp.Cookies(), t)
+		if !hasDeleteSessionCookie(logoutResp.Cookies()) {
+			t.Errorf("Expected session cookie to be deleted for logout request")
+		}
+	})
+
+	t.Run("Same token cannot be used twice", func(t *testing.T) {
+		token := acquireToken()
+		resp := tryLoadWithToken(token)
+		if !hasSessionCookie(resp.Cookies()) {
+			t.Errorf("Expected session cookie for valid token")
+		}
+
+		logoutResp := httpPost(baseURL+"/rest/noauth/auth/logout", nil, resp.Cookies(), t)
+		if !hasDeleteSessionCookie(logoutResp.Cookies()) {
+			t.Errorf("Expected session cookie to be deleted for logout request")
+		}
+
+		resp = tryLoadWithToken(token)
+		if hasSessionCookie(resp.Cookies()) {
+			t.Errorf("Unexpected session cookie for reused token")
 		}
 	})
 }
@@ -1723,7 +1819,7 @@ func TestConfigChanges(t *testing.T) {
 		return resp
 	}
 
-	mod := func(method, path string, data interface{}) {
+	mod := func(method, path string, data any) {
 		t.Helper()
 		bs, err := json.Marshal(data)
 		if err != nil {
@@ -1762,9 +1858,10 @@ func TestConfigChanges(t *testing.T) {
 
 	folder2Path := "/rest/config/folders/folder2"
 
-	// Create a folder and add another
+	// Create a folder and add another. Give folder2 a non-default
+	// RescanIntervalS so we can verify it survives a later partial PATCH.
 	mod(http.MethodPut, "/rest/config/folders", []config.FolderConfiguration{{ID: "folder1", Path: "folder1"}})
-	mod(http.MethodPut, folder2Path, config.FolderConfiguration{ID: "folder2", Path: "folder2"})
+	mod(http.MethodPut, folder2Path, config.FolderConfiguration{ID: "folder2", Path: "folder2", RescanIntervalS: 1234})
 
 	// Check they are there
 	get("/rest/config/folders/folder1").Body.Close()
@@ -1779,8 +1876,13 @@ func TestConfigChanges(t *testing.T) {
 	if err := unmarshalTo(resp.Body, &folder); err != nil {
 		t.Fatal(err)
 	}
-	if !dev.Paused {
+	if !folder.Paused {
 		t.Error("Expected folder to be paused")
+	}
+	// A partial PATCH must not reset other (default-tagged) attributes to
+	// their default values.
+	if folder.RescanIntervalS != 1234 {
+		t.Error("Expected RescanIntervalS to be preserved as 1234, got", folder.RescanIntervalS)
 	}
 
 	// Delete folder2
@@ -1821,6 +1923,14 @@ func TestSanitizedHostname(t *testing.T) {
 		} else if res != tc.out {
 			t.Errorf("%q => %q, expected %q", tc.in, res, tc.out)
 		}
+	}
+}
+
+func TestPrometheusMetrics(t *testing.T) {
+	// We should get some form of reasonable metrics response
+	bs := prometheusMetrics()
+	if !bytes.Contains(bs, []byte("TYPE go_info gauge")) {
+		t.Error("metrics should include go_info gauge")
 	}
 }
 

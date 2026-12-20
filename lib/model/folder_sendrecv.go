@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -143,8 +144,13 @@ func newSendReceiveFolder(model *model, ignores *ignore.Matcher, cfg config.Fold
 	f.puller = f
 
 	if f.Copiers == 0 {
+		// "Copiers" is effectively the concurrency level for a number of
+		// different processes in the folder runner, not only the specific
+		// copy step. TODO: Rename this config option at some point.
 		f.Copiers = defaultCopiers
 	}
+	// Cap the copiers at 2*NumCPU, so that we have a known upper bound.
+	f.Copiers = min(f.Copiers, 2*runtime.NumCPU())
 
 	// If the configured max amount of pending data is zero, we use the
 	// default. If it's configured to something non-zero but less than the
@@ -168,7 +174,6 @@ func (f *sendReceiveFolder) pull(ctx context.Context) (bool, error) {
 	go f.pullScannerRoutine(ctx, scanChan)
 	defer func() {
 		close(scanChan)
-		f.setState(FolderIdle)
 	}()
 
 	metricFolderPulls.WithLabelValues(f.ID).Inc()
@@ -224,7 +229,7 @@ func (f *sendReceiveFolder) pull(ctx context.Context) (bool, error) {
 	f.errorsMut.Unlock()
 
 	if pullErrNum > 0 {
-		f.evLogger.Log(events.FolderErrors, map[string]interface{}{
+		f.evLogger.Log(events.FolderErrors, map[string]any{
 			"folder": f.folderID,
 			"errors": f.Errors(),
 		})
@@ -244,10 +249,10 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	f.tempPullErrors = make(map[string]string)
 	f.errorsMut.Unlock()
 
-	pullChan := make(chan pullBlockState)
-	copyChan := make(chan copyBlocksState)
-	finisherChan := make(chan *sharedPullerState)
-	dbUpdateChan := make(chan dbUpdateJob)
+	pullChan := make(chan pullBlockState, f.Copiers)
+	copyChan := make(chan copyBlocksState, f.Copiers)
+	finisherChan := make(chan *sharedPullerState, f.Copiers)
+	dbUpdateChan := make(chan dbUpdateJob, f.Copiers)
 
 	var pullWg sync.WaitGroup
 	var copyWg sync.WaitGroup
@@ -275,9 +280,11 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	})
 
 	// finisherRoutine finishes when finisherChan is closed
-	doneWg.Go(func() {
-		f.finisherRoutine(ctx, finisherChan, dbUpdateChan, scanChan)
-	})
+	for range f.Copiers {
+		doneWg.Go(func() {
+			f.finisherRoutine(ctx, finisherChan, dbUpdateChan, scanChan)
+		})
+	}
 
 	fileDeletions, dirDeletions, err := f.processNeeded(ctx, dbUpdateChan, copyChan, scanChan)
 
@@ -382,11 +389,11 @@ loop:
 			if err != nil {
 				return nil, nil, err
 			}
-			if hasCurFile && file.BlocksEqual(curFile) {
+			if hasCurFile && curFile.Type == file.Type && file.BlocksEqual(curFile) {
 				// We are supposed to copy the entire file, and then fetch nothing. We
 				// are only updating metadata, so we don't actually *need* to make the
 				// copy.
-				f.shortcutFile(file, dbUpdateChan)
+				f.shortcutFile(file, curFile, dbUpdateChan, scanChan)
 			} else {
 				// Queue files for processing after directories and symlinks.
 				f.queue.Push(file.Name, file.Size, file.ModTime())
@@ -557,7 +564,7 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 
 	defer func() {
 		slog.Info("Created or updated directory", f.LogAttr(), file.LogAttr())
-		f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+		f.evLogger.Log(events.ItemFinished, map[string]any{
 			"folder": f.folderID,
 			"item":   file.Name,
 			"error":  events.Error(err),
@@ -663,10 +670,10 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 			f.newPullError(file.Name, fmt.Errorf("handling dir (setting permissions): %w", err))
 			return
 		}
-		if err := f.setPlatformData(&file, file.Name); err != nil {
-			f.newPullError(file.Name, fmt.Errorf("handling dir (setting metadata): %w", err))
-			return
-		}
+	}
+	if err := f.setPlatformData(&file, file.Name); err != nil {
+		f.newPullError(file.Name, fmt.Errorf("handling dir (setting metadata): %w", err))
+		return
 	}
 	dbUpdateChan <- dbUpdateJob{file, dbUpdateHandleDir}
 }
@@ -701,7 +708,7 @@ func (f *sendReceiveFolder) checkParent(file string, scanChan chan<- string) boo
 		return true
 	}
 	f.sl.Debug("Creating parent directory", slogutil.FilePath(file))
-	if err := f.mtimefs.MkdirAll(parent, 0o755); err != nil {
+	if err := f.mkdirAllWithOwnership(parent); err != nil {
 		f.newPullError(file, fmt.Errorf("creating parent dir: %w", err))
 		return false
 	}
@@ -709,6 +716,34 @@ func (f *sendReceiveFolder) checkParent(file string, scanChan chan<- string) boo
 		scanChan <- parent
 	}
 	return true
+}
+
+// mkdirAllWithOwnership creates missing parents from the top down so each
+// directory inherits the ownership of its parent before creating children.
+func (f *sendReceiveFolder) mkdirAllWithOwnership(path string) error {
+	if !f.CopyOwnershipFromParent || build.IsWindows {
+		return f.mtimefs.MkdirAll(path, fs.ModePerm)
+	}
+
+	if _, err := f.mtimefs.Lstat(path); !fs.IsNotExist(err) {
+		// Let MkdirAll check that an existing path is a directory.
+		return f.mtimefs.MkdirAll(path, fs.ModePerm)
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return fs.ErrNotExist
+	}
+	if err := f.mkdirAllWithOwnership(parent); err != nil {
+		return err
+	}
+	if err := f.mtimefs.Mkdir(path, fs.ModePerm); err != nil {
+		if fs.IsExist(err) {
+			// Another process may have created it. Preserve its ownership.
+			return f.mtimefs.MkdirAll(path, fs.ModePerm)
+		}
+		return err
+	}
+	return f.copyOwnershipFromParent(path)
 }
 
 // handleSymlink creates or updates the given symlink
@@ -730,7 +765,7 @@ func (f *sendReceiveFolder) handleSymlink(file protocol.FileInfo, dbUpdateChan c
 		} else {
 			slog.Info("Created or updated symlink", f.LogAttr(), file.LogAttr())
 		}
-		f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+		f.evLogger.Log(events.ItemFinished, map[string]any{
 			"folder": f.folderID,
 			"item":   file.Name,
 			"error":  events.Error(err),
@@ -825,7 +860,7 @@ func (f *sendReceiveFolder) deleteDir(file protocol.FileInfo, dbUpdateChan chan<
 		} else {
 			slog.Info("Deleted directory", f.LogAttr(), file.LogAttr())
 		}
-		f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+		f.evLogger.Log(events.ItemFinished, map[string]any{
 			"folder": f.folderID,
 			"item":   file.Name,
 			"error":  events.Error(err),
@@ -889,7 +924,7 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 		} else {
 			slog.Info("Deleted "+kind, f.LogAttr(), file.LogAttr())
 		}
-		f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+		f.evLogger.Log(events.ItemFinished, map[string]any{
 			"folder": f.folderID,
 			"item":   file.Name,
 			"error":  events.Error(err),
@@ -974,14 +1009,14 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 		} else {
 			slog.Info("Renamed file", f.LogAttr(), target.LogAttr(), slog.String("from", source.Name))
 		}
-		f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+		f.evLogger.Log(events.ItemFinished, map[string]any{
 			"folder": f.folderID,
 			"item":   source.Name,
 			"error":  events.Error(err),
 			"type":   "file",
 			"action": "delete",
 		})
-		f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+		f.evLogger.Log(events.ItemFinished, map[string]any{
 			"folder": f.folderID,
 			"item":   target.Name,
 			"error":  events.Error(err),
@@ -1251,7 +1286,7 @@ func populateOffsets(blocks []protocol.BlockInfo) {
 
 // shortcutFile sets file metadata, when that's the only thing that has
 // changed.
-func (f *sendReceiveFolder) shortcutFile(file protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob) {
+func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
 	f.sl.Debug("Taking metadata shortcut", slogutil.FilePath(file.Name))
 
 	f.evLogger.Log(events.ItemStarted, map[string]string{
@@ -1268,7 +1303,7 @@ func (f *sendReceiveFolder) shortcutFile(file protocol.FileInfo, dbUpdateChan ch
 		} else {
 			slog.Info("Updated file metadata", f.LogAttr(), file.LogAttr())
 		}
-		f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+		f.evLogger.Log(events.ItemFinished, map[string]any{
 			"folder": f.folderID,
 			"item":   file.Name,
 			"error":  events.Error(err),
@@ -1278,6 +1313,18 @@ func (f *sendReceiveFolder) shortcutFile(file protocol.FileInfo, dbUpdateChan ch
 	}()
 
 	f.queue.Done(file.Name)
+
+	info, err := f.mtimefs.Lstat(file.Name)
+	if fs.IsNotExist(err) {
+		scanChan <- file.Name
+		err = errModified
+	} else if err == nil {
+		err = f.scanIfItemChanged(file.Name, info, curFile, true, false, scanChan)
+	}
+	if err != nil {
+		f.newPullError(file.Name, fmt.Errorf("shortcut file (checking existing file): %w", err))
+		return
+	}
 
 	if !f.IgnorePerms && !file.NoPermissions {
 		if err = f.mtimefs.Chmod(file.Name, fs.FileMode(file.Permissions&0o777)); err != nil {
@@ -1434,15 +1481,15 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 // Returns true when the block was successfully copied.
 // The passed buffer must be large enough to accommodate the block.
 func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID string, block protocol.BlockInfo, state copyBlocksState, ffs fs.Filesystem, buf []byte) bool {
-	for e, err := range itererr.Zip(f.model.sdb.AllLocalBlocksWithHash(folderID, block.Hash)) {
-		if err != nil {
-			// We just ignore this and continue pulling instead (though
-			// there's a good chance that will fail too, if the DB is
-			// unhealthy).
-			f.sl.DebugContext(ctx, "Failed to get block information from database", "blockHash", block.Hash, slogutil.FilePath(state.file.Name), slogutil.Error(err))
-			return false
-		}
+	candidates, err := itererr.Collect(f.model.sdb.AllLocalBlocksWithHash(folderID, block.Hash))
+	if err != nil {
+		// We just ignore this and continue pulling instead (though there's
+		// a good chance that will fail too, if the DB is unhealthy).
+		f.sl.DebugContext(ctx, "Failed to get block information from database", "blockHash", block.Hash, slogutil.FilePath(state.file.Name), slogutil.Error(err))
+		return false
+	}
 
+	for _, e := range candidates {
 		if !f.copyBlockFromFile(ctx, e.FileName, e.Offset, state, ffs, block, buf) {
 			if state.failed() != nil {
 				return false
@@ -1741,7 +1788,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				f.model.progressEmitter.Deregister(state)
 			}
 
-			f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+			f.evLogger.Log(events.ItemFinished, map[string]any{
 				"folder": f.folderID,
 				"item":   state.file.Name,
 				"error":  events.Error(err),
@@ -1773,21 +1820,10 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob) in
 	tick := time.NewTicker(maxBatchTime)
 	defer tick.Stop()
 	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
-		// sync directories
-		for dir := range changedDirs {
-			delete(changedDirs, dir)
-			if !f.DisableFsync {
-				fd, err := f.mtimefs.Open(dir)
-				if err != nil {
-					f.sl.Debug("Fsync failed", slogutil.FilePath(dir), slogutil.Error(err))
-					continue
-				}
-				if err := fd.Sync(); err != nil {
-					f.sl.Debug("Fsync failed", slogutil.FilePath(dir), slogutil.Error(err))
-				}
-				fd.Close()
-			}
+		if !f.DisableFsync {
+			f.fsyncDirs(changedDirs)
 		}
+		clear(changedDirs)
 
 		// All updates to file/folder objects that originated remotely
 		// (across the network) use this call to updateLocals
@@ -1839,6 +1875,27 @@ loop:
 
 	batch.Flush()
 	return changed
+}
+
+func (f *sendReceiveFolder) fsyncDirs(changedDirs map[string]struct{}) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, f.Copiers)
+	for dir := range changedDirs {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			fd, err := f.mtimefs.Open(dir)
+			if err != nil {
+				f.sl.Debug("Fsync failed", slogutil.FilePath(dir), slogutil.Error(err))
+				return
+			}
+			if err := fd.Sync(); err != nil {
+				f.sl.Debug("Fsync failed", slogutil.FilePath(dir), slogutil.Error(err))
+			}
+			fd.Close()
+		})
+	}
+	wg.Wait()
 }
 
 // pullScannerRoutine aggregates paths to be scanned after pulling. The scan is

@@ -126,6 +126,7 @@ angular.module('syncthing.core')
         $scope.versioningDefaults = {
             selector: "none",
             trashcanClean: 0,
+            trashcanMaxSize: 0,
             cleanupIntervalS: 3600,
             simpleKeep: 5,
             staggeredMaxAge: 365,
@@ -1237,20 +1238,20 @@ angular.module('syncthing.core')
         };
 
         $scope.syncPercentage = function (folder) {
-            if (typeof $scope.model[folder] === 'undefined') {
+            var model = $scope.model[folder];
+            if (typeof model === 'undefined') {
                 return 100;
             }
-            if ($scope.model[folder].needTotalItems === 0) {
+            if (model.needTotalItems === 0) {
                 return 100;
             }
-            if (($scope.model[folder].needBytes == 0 && $scope.model[folder].needDeletes > 0) || $scope.model[folder].globalBytes == 0) {
-                // We don't need any data, but we have deletes that we need
-                // to do. Drop down the completion percentage to indicate
-                // that we have stuff to do.
-                // Do the same thing in case we only have zero byte files to sync.
+            if (model.needBytes == 0 && model.needTotalItems > 0) {
+                // We don't need any data, but we have deletes, directories,
+                // symlinks or zero byte files that we need to do. Drop down the
+                // completion percentage to indicate that we have stuff to do.
                 return 95;
             }
-            return progressIntegerPercentage($scope.model[folder].inSyncBytes, $scope.model[folder].globalBytes);
+            return progressIntegerPercentage(model.inSyncBytes, model.globalBytes);
         };
 
         $scope.scanPercentage = function (folder) {
@@ -2567,9 +2568,11 @@ angular.module('syncthing.core')
             // Apply parameters currently in use
             switch (currentVersioning.type) {
             case "trashcan":
+                $scope.currentFolder._guiVersioning.trashcanMaxSize = (+currentVersioning.params.maxSize || 0) / (1024 * 1024);
                 $scope.currentFolder._guiVersioning.trashcanClean = +currentVersioning.params.cleanoutDays;
                 break;
             case "simple":
+                $scope.currentFolder._guiVersioning.trashcanMaxSize = (+currentVersioning.params.maxSize || 0) / (1024 * 1024);
                 $scope.currentFolder._guiVersioning.simpleKeep = +currentVersioning.params.keep;
                 $scope.currentFolder._guiVersioning.trashcanClean = +currentVersioning.params.cleanoutDays;
                 break;
@@ -2752,9 +2755,11 @@ angular.module('syncthing.core')
             }
             switch (folderCfg._guiVersioning.selector) {
             case "trashcan":
+                folderCfg.versioning.params.maxSize = '' + Math.round(folderCfg._guiVersioning.trashcanMaxSize * 1024 * 1024);
                 folderCfg.versioning.params.cleanoutDays = '' + folderCfg._guiVersioning.trashcanClean;
                 break;
             case "simple":
+                folderCfg.versioning.params.maxSize = '' + Math.round(folderCfg._guiVersioning.trashcanMaxSize * 1024 * 1024);
                 folderCfg.versioning.params.keep = '' + folderCfg._guiVersioning.simpleKeep,
                 folderCfg.versioning.params.cleanoutDays = '' + folderCfg._guiVersioning.trashcanClean;
                 break;
@@ -3099,6 +3104,9 @@ angular.module('syncthing.core')
                             $scope.restoreVersions.tree = $("#restoreTree").fancytree({
                                 extensions: ["table", "filter", "glyph"],
                                 quicksearch: true,
+                                // Node titles are remote-controlled file/path
+                                // components; render them as text, not HTML.
+                                escapeTitles: true,
                                 filter: {
                                     hideExpanders: true,
                                     mode: "hide"

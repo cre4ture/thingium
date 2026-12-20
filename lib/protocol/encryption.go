@@ -92,32 +92,26 @@ func (e encryptedModel) Request(req *Request) (RequestResponse, error) {
 		return nil, fmt.Errorf("decrypting name: %w", err)
 	}
 	realSize := req.Size - blockOverhead
-	realOffset := req.Offset - int64(req.BlockNo*blockOverhead)
+	if req.Offset < 0 || req.BlockNo < 0 || int64(req.BlockNo) > req.Offset/blockOverhead {
+		return nil, newProtocolError(errors.New("invalid encrypted request offset or block number"), "request")
+	}
+	realOffset := req.Offset - int64(req.BlockNo)*blockOverhead
 
 	if req.Size < minPaddedSize {
 		return nil, errors.New("short request")
 	}
 
-	// Attempt to decrypt the block hash; it may be nil depending on what
-	// type of device the request comes from. Trusted devices with
-	// encryption enabled know the hash but don't bother to encrypt & send
-	// it to us. Untrusted devices have the hash from the encrypted index
-	// data and do send it. The model knows to only verify the hash if it
-	// actually gets one.
-
-	var realHash []byte
+	// Decrypt the block hash.
 	fileKey := e.keyGen.FileKey(realName, folderKey)
-	if len(req.Hash) > 0 {
-		var additional [8]byte
-		binary.BigEndian.PutUint64(additional[:], uint64(realOffset))
-		realHash, err = decryptDeterministic(req.Hash, fileKey, additional[:])
-		if err != nil {
-			// "Legacy", no offset additional data?
-			realHash, err = decryptDeterministic(req.Hash, fileKey, nil)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("decrypting block hash: %w", err)
-		}
+	var additional [8]byte
+	binary.BigEndian.PutUint64(additional[:], uint64(realOffset))
+	realHash, err := decryptDeterministic(req.Hash, fileKey, additional[:])
+	if err != nil {
+		// "Legacy", no offset additional data?
+		realHash, err = decryptDeterministic(req.Hash, fileKey, nil)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("decrypting block hash: %w", err)
 	}
 
 	// Perform that request and grab the data.
@@ -217,12 +211,10 @@ func (e encryptedConnection) Request(ctx context.Context, req *Request) ([]byte,
 
 	// Encrypt / adjust the request parameters.
 
-	encSize := req.Size
-	if encSize < minPaddedSize {
+	encSize := max(req.Size,
 		// Make a request for minPaddedSize data instead of the smaller
 		// block. We'll chop of the extra data later.
-		encSize = minPaddedSize
-	}
+		minPaddedSize)
 	encSize += blockOverhead
 	encName := encryptName(req.Name, folderKey)
 	encOffset := req.Offset + int64(req.BlockNo*blockOverhead)
@@ -248,6 +240,11 @@ func (e encryptedConnection) Request(ctx context.Context, req *Request) ([]byte,
 
 	bs, err = DecryptBytes(bs, fileKey)
 	if err != nil {
+		return nil, err
+	}
+	if len(bs) < req.Size {
+		err := newProtocolError(fmt.Errorf("decrypted response size %d smaller than requested %d", len(bs), req.Size), "response")
+		e.conn.internalClose(err)
 		return nil, err
 	}
 	return bs[:req.Size], nil
@@ -427,7 +424,11 @@ func DecryptFileInfo(keyGen *KeyGenerator, fi FileInfo, folderKey *[keySize]byte
 	// Preserve sequence, which is legitimately controlled by the untrusted device
 	decFI.Sequence = fi.Sequence
 
-	return FileInfoFromWire(&decFI), nil
+	res := FileInfoFromWire(&decFI)
+	if err := checkFileInfoConsistency(res); err != nil {
+		return FileInfo{}, newProtocolError(err, "decrypted file info")
+	}
+	return res, nil
 }
 
 var base32Hex = base32.HexEncoding.WithPadding(base32.NoPadding)

@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"buf.build/go/protovalidate"
 	lz4 "github.com/pierrec/lz4/v4"
 	"google.golang.org/protobuf/proto"
 
@@ -56,7 +57,8 @@ const (
 	// DesiredPerFileBlocks is the number of blocks we aim for per file
 	DesiredPerFileBlocks = 2000
 
-	SyntheticDirectorySize = 128
+	// We used to send this size for directories and still accept that for compat.
+	deprecatedSyntheticDirectorySize = 128
 
 	// don't bother compressing messages smaller than this many bytes
 	compressionThreshold = 128
@@ -68,15 +70,16 @@ const (
 )
 
 var (
-	ErrClosed             = errors.New("connection closed")
-	ErrTimeout            = errors.New("read timeout")
-	errNotCompressible    = errors.New("not compressible")
-	errUnknownMessage     = errors.New("unknown message")
-	errInvalidFilename    = errors.New("filename is invalid")
-	errUncleanFilename    = errors.New("filename not in canonical format")
-	errDeletedHasBlocks   = errors.New("deleted file with non-empty block list")
-	errDirectoryHasBlocks = errors.New("directory with non-empty block list")
-	errFileHasNoBlocks    = errors.New("file with empty block list")
+	ErrClosed           = errors.New("connection closed")
+	ErrTimeout          = errors.New("read timeout")
+	errNotCompressible  = errors.New("not compressible")
+	errUnknownMessage   = errors.New("unknown message")
+	errInvalidFilename  = errors.New("filename is invalid")
+	errUncleanFilename  = errors.New("filename not in canonical format")
+	errDeletedHasBlocks = errors.New("deleted file with non-empty block list")
+	errNonFileHasBlocks = errors.New("non-file type with non-empty block list")
+	errNonFileHasSize   = errors.New("non-file type with nonzero size")
+	errFileHasNoBlocks  = errors.New("file with empty block list")
 )
 
 type Model interface {
@@ -503,6 +506,12 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			if msg.Size > MaxRequestSize {
 				return newProtocolError(fmt.Errorf("request size %d exceeds maximum allowed", msg.Size), msgContext)
 			}
+			if len(msg.Hash) == 0 {
+				// Syncthing versions older than v1.28.1 omit the hash in
+				// encrypted requests from trusted devices (a rare config)
+				// and will run into this.
+				return newProtocolError(errors.New("request missing block hash"), msgContext)
+			}
 			go c.handleRequest(requestFromWire(msg))
 
 		case *bep.Response:
@@ -579,6 +588,9 @@ func (c *rawConnection) readMessageAfterHeader(hdr *bep.Header, fourByteBuf []by
 	if err := proto.Unmarshal(buf, msg); err != nil {
 		return nil, fmt.Errorf("unmarshalling message: %w", err)
 	}
+	if err := protovalidate.Validate(msg); err != nil {
+		return nil, fmt.Errorf("validating message: %w", err)
+	}
 
 	return msg, nil
 }
@@ -641,14 +653,28 @@ func checkFileInfoConsistency(f FileInfo) error {
 		return err
 	}
 
+	switch f.Type {
+	case FileInfoTypeFile, FileInfoTypeDirectory, FileInfoTypeSymlink, FileInfoTypeSymlinkFile, FileInfoTypeSymlinkDirectory:
+	default:
+		return fmt.Errorf("unknown file type %d", f.Type)
+	}
+
 	switch {
 	case f.Deleted && len(f.Blocks) != 0:
 		// Deleted files should have no blocks
 		return errDeletedHasBlocks
 
-	case f.Type == FileInfoTypeDirectory && len(f.Blocks) != 0:
-		// Directories should have no blocks
-		return errDirectoryHasBlocks
+	case f.Type != FileInfoTypeFile && len(f.Blocks) != 0:
+		// Only files should have blocks
+		return errNonFileHasBlocks
+
+	case f.IsDirectory() && f.Size != 0 && f.Size != deprecatedSyntheticDirectorySize:
+		// Directories should be size zero or the synthetic directory size
+		return errNonFileHasSize
+
+	case f.IsSymlink() && f.Size != 0:
+		// Symlinks should be size zero
+		return errNonFileHasSize
 
 	case !f.Deleted && !f.IsInvalid() && f.Type == FileInfoTypeFile && len(f.Blocks) == 0:
 		// Non-deleted, non-invalid files should have at least one block
@@ -689,6 +715,10 @@ func checkFilename(name string) error {
 func (c *rawConnection) handleRequest(req *Request) {
 	res, err := c.model.Request(req)
 	if err != nil {
+		if _, ok := errors.AsType[protocolError](err); ok {
+			c.internalClose(err)
+			return
+		}
 		resp := &Response{
 			ID:   req.ID,
 			Code: errorToCode(err),
@@ -1123,8 +1153,14 @@ func lz4Decompress(src []byte) ([]byte, error) {
 	return buf[:n], nil
 }
 
+type protocolError struct {
+	error
+}
+
+func (e protocolError) Unwrap() error { return e.error }
+
 func newProtocolError(err error, msgContext string) error {
-	return fmt.Errorf("protocol error on %v: %w", msgContext, err)
+	return protocolError{fmt.Errorf("protocol error on %v: %w", msgContext, err)}
 }
 
 func newHandleError(err error, msgContext string) error {

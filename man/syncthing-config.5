@@ -27,7 +27,7 @@ level margin: \\n[rst2man-indent\\n[rst2man-indent-level]]
 .\" new: \\n[rst2man-indent\\n[rst2man-indent-level]]
 .in \\n[rst2man-indent\\n[rst2man-indent-level]]u
 ..
-.TH "SYNCTHING-CONFIG" "5" "May 13, 2026" "v2.1.0" "Syncthing"
+.TH "SYNCTHING-CONFIG" "5" "Oct 21, 2026" "v2.1.0" "Syncthing"
 .SH NAME
 syncthing-config \- Syncthing Configuration
 .SH OVERVIEW
@@ -202,7 +202,6 @@ may no longer correspond to the defaults.
         <autoUpgradeIntervalH>12</autoUpgradeIntervalH>
         <upgradeToPreReleases>false</upgradeToPreReleases>
         <keepTemporariesH>24</keepTemporariesH>
-        <cacheIgnoredFiles>false</cacheIgnoredFiles>
         <progressUpdateIntervalS>5</progressUpdateIntervalS>
         <limitBandwidthInLan>false</limitBandwidthInLan>
         <minHomeDiskFree unit=\(dq%\(dq>1</minHomeDiskFree>
@@ -711,7 +710,7 @@ Added in version 2.1.0.
 
 .sp
 Whether to use block indexing for the folder; defaults to \fBtrue\fP for
-send\-only and receive\-only folders. Block indexing makes it possible for
+send\-receive and receive\-only folders. Block indexing makes it possible for
 Syncthing to reuse data blocks between files (even in different
 folders), but requires maintaining an index of every individual block’s
 hash. This index can be costly for large folders, so indexing can be
@@ -1208,7 +1207,6 @@ Search filter for user searches.
     <autoUpgradeIntervalH>12</autoUpgradeIntervalH>
     <upgradeToPreReleases>false</upgradeToPreReleases>
     <keepTemporariesH>24</keepTemporariesH>
-    <cacheIgnoredFiles>false</cacheIgnoredFiles>
     <progressUpdateIntervalS>5</progressUpdateIntervalS>
     <limitBandwidthInLan>false</limitBandwidthInLan>
     <minHomeDiskFree unit=\(dq%\(dq>1</minHomeDiskFree>
@@ -1388,13 +1386,6 @@ are kept, the data they contain need not be transferred again.
 .UNINDENT
 .INDENT 0.0
 .TP
-.B cacheIgnoredFiles
-Whether to cache the results of ignore pattern evaluation. Performance
-at the price of memory. Defaults to \fBfalse\fP as the cost for evaluating
-ignores is usually not significant.
-.UNINDENT
-.INDENT 0.0
-.TP
 .B progressUpdateIntervalS
 How often in seconds the progress of ongoing downloads is made available to
 the GUI. Set to \fB\-1\fP to disable. Note that when disabled, the detailed
@@ -1528,11 +1519,10 @@ addresses to global discovery.
 .INDENT 0.0
 .TP
 .B sendFullIndexOnUpgrade
-Controls whether all index data is resent when an upgrade has happened,
-equivalent to starting Syncthing with \fB\-\-reset\-deltas\fP\&.  This used
-to be the default behavior in older versions, but is mainly useful as a
-troubleshooting step and causes high database churn. The default is now
-\fBfalse\fP\&.
+Controls whether all index data is resent when an upgrade has happened.
+This used to be the default behavior in older versions, but is mainly useful
+as a troubleshooting step and causes high database churn.  The default is
+now \fBfalse\fP\&.
 .UNINDENT
 .INDENT 0.0
 .TP

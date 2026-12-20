@@ -9,6 +9,7 @@ package model
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,8 +94,10 @@ func TestRequest(t *testing.T) {
 
 	m.ScanFolder("default")
 
+	foobarHash := sha256.Sum256([]byte("foobar"))
+
 	// Existing, shared file
-	res, err := m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "foo", Size: 6})
+	res, err := m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "foo", Size: 6, Hash: foobarHash[:]})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,35 +107,42 @@ func TestRequest(t *testing.T) {
 	}
 
 	// Existing, nonshared file
-	_, err = m.Request(device2Conn, &protocol.Request{Folder: "default", Name: "foo", Size: 6})
+	_, err = m.Request(device2Conn, &protocol.Request{Folder: "default", Name: "foo", Size: 6, Hash: foobarHash[:]})
 	if err == nil {
 		t.Error("Unexpected nil error on insecure file read")
 	}
 
 	// Nonexistent file
-	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "nonexistent", Size: 6})
+	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "nonexistent", Size: 6, Hash: foobarHash[:]})
 	if err == nil {
 		t.Error("Unexpected nil error on insecure file read")
 	}
 
 	// Shared folder, but disallowed file name
-	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "../walk.go", Size: 6})
+	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "../walk.go", Size: 6, Hash: foobarHash[:]})
 	if err == nil {
 		t.Error("Unexpected nil error on insecure file read")
 	}
 
 	// Negative size
-	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "foo", Size: -4})
+	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "foo", Size: -4, Hash: foobarHash[:]})
 	if err == nil {
 		t.Error("Unexpected nil error on insecure file read")
 	}
 
-	// Larger block than available
+	// Missing hash
+	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "foo", Size: 6})
+	if err == nil {
+		t.Error("Unexpected nil error on request without hash")
+	}
+
+	// Larger block than available, with a mismatched hash
 	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "foo", Size: 42, Hash: []byte("hash necessary but not checked")})
 	if err == nil {
 		t.Error("Unexpected nil error on read past end of file")
 	}
-	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "foo", Size: 42})
+	// Larger block than available, with the matching hash of the short read
+	_, err = m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "foo", Size: 42, Hash: foobarHash[:]})
 	if err != nil {
 		t.Error("Unexpected error when large read should be permitted")
 	}
@@ -141,7 +151,7 @@ func TestRequest(t *testing.T) {
 func genFiles(n int) []protocol.FileInfo {
 	files := make([]protocol.FileInfo, n)
 	t := time.Now().Unix()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		files[i] = protocol.FileInfo{
 			Name:      fmt.Sprintf("file%d", i),
 			ModifiedS: t,
@@ -204,53 +214,31 @@ func benchmarkIndexUpdate(b *testing.B, nfiles, nufiles int) {
 	b.ReportAllocs()
 }
 
-func BenchmarkRequestOut(b *testing.B) {
-	m := setupModel(b, defaultCfgWrapper)
-	defer cleanupModel(m)
-
-	const n = 1000
-	files := genFiles(n)
-
-	fc := newFakeConnection(device1, m)
-	for _, f := range files {
-		fc.addFile(f.Name, 0o644, protocol.FileInfoTypeFile, []byte("some data to return"))
-	}
-	m.AddConnection(fc, protocol.Hello{})
-	must(b, m.Index(device1Conn, &protocol.Index{Folder: "default", Files: files}))
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		data, err := m.RequestGlobal(b.Context(), device1, "default", files[i%n].Name, 0, 0, 32, nil, false)
-		if err != nil {
-			b.Error(err)
-		}
-		if data == nil {
-			b.Error("nil data")
-		}
-	}
-}
-
 func BenchmarkRequestInSingleFile(b *testing.B) {
-	w, cancel := newConfigWrapper(defaultCfg)
-	defer cancel()
-	ffs := w.FolderList()[0].Filesystem()
+	w, fcfg := newDefaultCfgWrapper(b)
+	ffs := fcfg.Filesystem()
 	m := setupModel(b, w)
 	defer cleanupModel(m)
 
-	buf := make([]byte, 128<<10)
+	const (
+		dir  = "request/for/a/file/in/a/couple/of/dirs"
+		name = dir + "/128k"
+		size = 128 << 10
+	)
+	buf := make([]byte, size)
 	srand.Read(buf)
-	must(b, ffs.MkdirAll("request/for/a/file/in/a/couple/of/dirs", 0o755))
-	writeFile(b, ffs, "request/for/a/file/in/a/couple/of/dirs/128k", buf)
+	must(b, ffs.MkdirAll(dir, 0o755))
+	writeFile(b, ffs, name, buf)
+	hash := sha256.Sum256(buf)
 
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		if _, err := m.Request(device1Conn, &protocol.Request{Folder: "default", Name: "request/for/a/file/in/a/couple/of/dirs/128k", Size: 128 << 10}); err != nil {
-			b.Error(err)
+	b.SetBytes(size)
+	for b.Loop() {
+		res, err := m.Request(device1Conn, &protocol.Request{Folder: fcfg.ID, Name: name, Size: size, Hash: hash[:]})
+		if err != nil {
+			b.Fatal(err)
 		}
+		res.Close()
 	}
-
-	b.SetBytes(128 << 10)
 }
 
 func TestDeviceRename(t *testing.T) {
@@ -938,6 +926,70 @@ func TestIntroducer(t *testing.T) {
 	}
 }
 
+// An introducer announcing a folder that we have, but that is not shared
+// with the introducer, must not get devices added to it on the introducer's
+// behalf. Not even the introducer itself.
+func TestIntroducerNotSharedFolder(t *testing.T) {
+	m, cancel := newState(t, config.Configuration{
+		Version: config.CurrentVersion,
+		Devices: []config.DeviceConfiguration{
+			{
+				DeviceID:   device1,
+				Introducer: true,
+			},
+			{
+				DeviceID: device2,
+			},
+		},
+		Folders: []config.FolderConfiguration{
+			{
+				FilesystemType: config.FilesystemTypeFake,
+				ID:             "folder1",
+				Path:           "testdata",
+				// Shared with device2, but not with the introducer.
+				Devices: []config.FolderDeviceConfiguration{
+					{DeviceID: device2},
+				},
+			},
+			{
+				FilesystemType: config.FilesystemTypeFake,
+				ID:             "folder2",
+				Path:           "testdata",
+				// Shared with the introducer.
+				Devices: []config.FolderDeviceConfiguration{
+					{DeviceID: device1},
+				},
+			},
+		},
+	})
+	defer cleanupModel(m)
+	defer cancel()
+
+	// The introducer announces that it shares folder1 with itself and
+	// device2, and folder2 with device2.
+	cc := basicClusterConfig(myID, device1, "folder1", "folder2")
+	cc.Folders[0].Devices = append(cc.Folders[0].Devices, protocol.Device{ID: device2})
+	cc.Folders[1].Devices = append(cc.Folders[1].Devices, protocol.Device{ID: device2})
+	m.ClusterConfig(device1Conn, cc)
+
+	// The introducer must not have added itself to folder1, which is not
+	// shared with it, and the existing sharing must be untouched.
+	folder1 := m.cfg.Folders()["folder1"]
+	if folder1.SharedWith(device1) {
+		t.Error("introducer added itself to a folder not shared with it")
+	}
+	if !folder1.SharedWith(device2) {
+		t.Error("expected folder 1 to still be shared with device 2")
+	}
+
+	// Introductions must still happen for folders shared with the
+	// introducer.
+	folder2 := m.cfg.Folders()["folder2"]
+	if dev, ok := folder2.Device(device2); !ok || !dev.IntroducedBy.Equals(device1) {
+		t.Error("expected device 2 to be introduced to folder 2 by device 1")
+	}
+}
+
 func TestIssue4897(t *testing.T) {
 	m, cancel := newState(t, config.Configuration{
 		Version: config.CurrentVersion,
@@ -997,7 +1049,7 @@ func TestIssue5063(t *testing.T) {
 
 	reps := 10
 	ids := make([]string, reps)
-	for i := 0; i < reps; i++ {
+	for i := range reps {
 		ids[i] = srand.String(8)
 		wg.Go(func() { addAndVerify(ids[i]) })
 	}
@@ -1029,6 +1081,21 @@ func TestAutoAcceptRejected(t *testing.T) {
 
 	if cfg, ok := m.cfg.Folder(id); ok && cfg.SharedWith(device1) {
 		t.Error("unexpected shared", id)
+	}
+}
+
+func TestAutoAcceptIgnoredFolder(t *testing.T) {
+	// Nothing happens if the folder is ignored for the device
+	id := srand.String(8)
+	tcfg := defaultAutoAcceptCfg.Copy()
+	tcfg.Devices[1].IgnoredFolders = []config.ObservedFolder{{ID: id}}
+	m, cancel := newState(t, tcfg)
+	defer cleanupModel(m)
+	defer cancel()
+	m.ClusterConfig(device1Conn, createClusterConfig(device1, id))
+
+	if _, ok := m.cfg.Folder(id); ok {
+		t.Error("unexpected folder", id)
 	}
 }
 
@@ -1593,7 +1660,7 @@ func TestIgnores(t *testing.T) {
 		ID: "fresh", Path: "XXX",
 		FilesystemType: config.FilesystemTypeFake,
 	}
-	ignores := ignore.New(fcfg.Filesystem(), ignore.WithCache(m.cfg.Options().CacheIgnoredFiles))
+	ignores := ignore.New(fcfg.Filesystem())
 	m.mut.Lock()
 	m.folderCfgs[fcfg.ID] = fcfg
 	m.folderIgnores[fcfg.ID] = ignores
@@ -1608,7 +1675,7 @@ func TestIgnores(t *testing.T) {
 	pausedDefaultFolderConfig := defaultFolderConfig
 	pausedDefaultFolderConfig.Paused = true
 
-	m.restartFolder(defaultFolderConfig, pausedDefaultFolderConfig, false)
+	m.restartFolder(defaultFolderConfig, pausedDefaultFolderConfig)
 	// Here folder initialization is not an issue as a paused folder isn't
 	// added to the model and thus there is no initial scan happening.
 
@@ -1658,7 +1725,7 @@ func waitForState(t *testing.T, sub events.Subscription, folder, expected string
 	for {
 		select {
 		case ev := <-sub.C():
-			data := ev.Data.(map[string]interface{})
+			data := ev.Data.(map[string]any)
 			if data["folder"].(string) == folder {
 				if data["error"] == nil {
 					err = ""
@@ -1777,10 +1844,12 @@ func TestGlobalDirectoryTree(t *testing.T) {
 	b := func(isfile bool, path ...string) protocol.FileInfo {
 		typ := protocol.FileInfoTypeDirectory
 		var blocks []protocol.BlockInfo
+		var size int64
 
 		if isfile {
 			typ = protocol.FileInfoTypeFile
 			blocks = []protocol.BlockInfo{{Offset: 0x0, Size: 0xa, Hash: []uint8{0x2f, 0x72, 0xcc, 0x11, 0xa6, 0xfc, 0xd0, 0x27, 0x1e, 0xce, 0xf8, 0xc6, 0x10, 0x56, 0xee, 0x1e, 0xb1, 0x24, 0x3b, 0xe3, 0x80, 0x5b, 0xf9, 0xa9, 0xdf, 0x98, 0xf9, 0x2f, 0x76, 0x36, 0xb0, 0x5c}}}
+			size = 0xa
 		}
 		seq++
 		return protocol.FileInfo{
@@ -1788,7 +1857,7 @@ func TestGlobalDirectoryTree(t *testing.T) {
 			Type:      typ,
 			ModifiedS: 0x666,
 			Blocks:    blocks,
-			Size:      0xa,
+			Size:      size,
 			Sequence:  seq,
 		}
 	}
@@ -1804,7 +1873,7 @@ func TestGlobalDirectoryTree(t *testing.T) {
 		return &TreeEntry{
 			Name:     name,
 			ModTime:  time.Unix(0x666, 0),
-			Size:     128,
+			Size:     0,
 			Type:     protocol.FileInfoTypeDirectory.String(),
 			Children: entries,
 		}
@@ -1868,7 +1937,7 @@ func TestGlobalDirectoryTree(t *testing.T) {
 		f("zzrootfile"),
 	}
 
-	mm := func(data interface{}) string {
+	mm := func(data any) string {
 		bytes, err := json.MarshalIndent(data, "", "  ")
 		if err != nil {
 			panic(err)
@@ -2204,7 +2273,7 @@ func TestIndexesForUnknownDevicesDropped(t *testing.T) {
 		t.Error("expected two devices")
 	}
 
-	m.newFolder(defaultFolderConfig, false)
+	m.newFolder(defaultFolderConfig)
 	defer cleanupModel(m)
 
 	if devs, err := m.sdb.ListDevicesForFolder("default"); err != nil || len(devs) != 1 {
@@ -2940,7 +3009,7 @@ func TestFolderRestartZombies(t *testing.T) {
 	// Run a few parallel configuration changers for one second. Each waits
 	// for the commit to complete, but there are many of them.
 	var wg sync.WaitGroup
-	for i := 0; i < 25; i++ {
+	for range 25 {
 		wg.Go(func() {
 			t0 := time.Now()
 			for time.Since(t0) < time.Second {
@@ -2979,15 +3048,16 @@ func TestRequestLimit(t *testing.T) {
 	defer cleanupModel(m)
 	m.ScanFolder("default")
 
+	emptyHash := sha256.Sum256(nil)
 	befReq := time.Now()
-	first, err := m.Request(conn, &protocol.Request{Folder: "default", Name: file, Size: 2000})
+	first, err := m.Request(conn, &protocol.Request{Folder: "default", Name: file, Size: 2000, Hash: emptyHash[:]})
 	if err != nil {
 		t.Fatalf("First request failed: %v", err)
 	}
 	reqDur := time.Since(befReq)
 	returned := make(chan struct{})
 	go func() {
-		second, err := m.Request(conn, &protocol.Request{Folder: "default", Name: file, Size: 2000})
+		second, err := m.Request(conn, &protocol.Request{Folder: "default", Name: file, Size: 2000, Hash: emptyHash[:]})
 		if err != nil {
 			t.Errorf("Second request failed: %v", err)
 		}
@@ -3245,7 +3315,7 @@ func TestRenameSequenceOrder(t *testing.T) {
 	numFiles := 20
 
 	ffs := fcfg.Filesystem()
-	for i := 0; i < numFiles; i++ {
+	for i := range numFiles {
 		v := fmt.Sprintf("%d", i)
 		writeFile(t, ffs, v, []byte(v))
 	}
@@ -3257,17 +3327,20 @@ func TestRenameSequenceOrder(t *testing.T) {
 		t.Errorf("Unexpected count: %d != %d", count, numFiles)
 	}
 
-	// Modify all the files, other than the ones we expect to rename
-	for i := 0; i < numFiles; i++ {
-		if i == 3 || i == 17 || i == 16 || i == 4 {
+	// Modify all the files other than the rename sources, whose content we
+	// keep intact so the renamed copies still match by block hash.
+	for i := range numFiles {
+		if i == 3 || i == 16 {
 			continue
 		}
 		v := fmt.Sprintf("%d", i)
 		writeFile(t, ffs, v, []byte(v+"-new"))
 	}
-	// Rename
-	must(t, ffs.Rename("3", "17"))
-	must(t, ffs.Rename("16", "4"))
+	// Rename to previously unseen names. Renaming onto an existing name is
+	// treated as an in-place update rather than a rename, since rename
+	// detection only runs for files that are new on disk.
+	must(t, ffs.Rename("3", "20"))
+	must(t, ffs.Rename("16", "21"))
 
 	// Scan
 	m.ScanFolders()
@@ -3278,10 +3351,10 @@ func TestRenameSequenceOrder(t *testing.T) {
 	it, errFn := m.LocalFilesSequenced("default", protocol.LocalDeviceID, 0)
 	for i := range it {
 		t.Log(i)
-		if i.FileName() == "17" {
+		if i.FileName() == "20" {
 			firstExpectedSequence = i.SequenceNo() + 1
 		}
-		if i.FileName() == "4" {
+		if i.FileName() == "21" {
 			secondExpectedSequence = i.SequenceNo() + 1
 		}
 		if i.FileName() == "3" {
@@ -3372,7 +3445,7 @@ func TestRenameBatchFlush(t *testing.T) {
 	writeFile(t, ffs, "dst-a", content)
 	writeFile(t, ffs, "dst-b", content)
 	for i := range MaxBatchSizeFiles * 2 {
-		writeFile(t, ffs, fmt.Sprintf("filler-%04d", i), []byte(fmt.Sprintf("filler-%04d", i)))
+		writeFile(t, ffs, fmt.Sprintf("filler-%04d", i), fmt.Appendf(nil, "filler-%04d", i))
 	}
 
 	m.ScanFolders()

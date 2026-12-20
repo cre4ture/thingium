@@ -91,7 +91,6 @@ type Report struct {
 	NATType string `json:"natType,omitempty" metric:"nat_detection,gaugeVec:type" since:"3"`
 
 	AlwaysLocalNets            bool `json:"alwaysLocalNets,omitempty" metric:"feature_count{feature=AlwaysLocalNets},gauge" since:"3"`
-	CacheIgnoredFiles          bool `json:"cacheIgnoredFiles,omitempty" metric:"feature_count{feature=CacheIgnoredFiles},gauge" since:"3"`
 	OverwriteRemoteDeviceNames bool `json:"overwriteRemoteDeviceNames,omitempty" metric:"feature_count{feature=OverwriteRemoteDeviceNames},gauge" since:"3"`
 	ProgressEmitterEnabled     bool `json:"progressEmitterEnabled,omitempty" metric:"feature_count{feature=ProgressEmitterEnabled},gauge" since:"3"`
 	CustomDefaultFolderPath    bool `json:"customDefaultFolderPath,omitempty" metric:"feature_count{feature=CustomDefaultFolderPath},gauge" since:"3"`
@@ -233,7 +232,7 @@ func (r Report) Value() (driver.Value, error) {
 	return string(bs), err
 }
 
-func (r *Report) Scan(value interface{}) error {
+func (r *Report) Scan(value any) error {
 	// Zero out the previous value
 	// JSON un-marshaller does not touch fields that are not in the payload, so we carry over values from a previous
 	// scan.
@@ -246,7 +245,7 @@ func (r *Report) Scan(value interface{}) error {
 	return json.Unmarshal(b, &r)
 }
 
-func clear(v interface{}, since int) error {
+func clear(v any, since int) error {
 	s := reflect.ValueOf(v).Elem()
 	t := s.Type()
 
@@ -270,7 +269,7 @@ func clear(v interface{}, since int) error {
 		}
 
 		// Dive deeper
-		if f.Kind() == reflect.Ptr {
+		if f.Kind() == reflect.Pointer {
 			f = f.Elem()
 		}
 
